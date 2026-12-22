@@ -1,0 +1,223 @@
+name: Build and publish customized Gcam Services Provider
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '.github/**'
+      - '**.md'
+  schedule:
+    # Every other day, staggered with the other forks, not on the full hour.
+    - cron: '47 4 1-31/2 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: gcam-services-provider-fork-release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the triggering source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+          fetch-depth: 0
+
+      - name: Integrate the latest stable upstream release
+        id: sync
+        if: github.event_name == 'schedule'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'merged=false' >> "$GITHUB_OUTPUT"
+          git remote add upstream https://github.com/lukaspieper/Gcam-Services-Provider.git
+          git fetch upstream '+refs/tags/*:refs/tags/upstream/*'
+          baseline="$(tr -d '\r\n' < .github/upstream-release-tag)"
+          latest_tag="$(git for-each-ref --format='%(refname:strip=3)' refs/tags/upstream \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1)"
+          [[ -n "$latest_tag" ]] || { echo 'No stable upstream release tags were found.' >&2; exit 1; }
+          if [[ "$(printf '%s\n%s\n' "$baseline" "$latest_tag" | sort -V | tail -n 1)" == "$baseline" ]]; then
+            echo "Upstream is current at ${baseline}."
+            exit 0
+          fi
+
+          marker="sync-conflict/${latest_tag}"
+          if [[ -n "$(git ls-remote --heads origin "refs/heads/${marker}")" ]]; then
+            echo "::warning::Upstream ${latest_tag} has a known merge conflict (branch ${marker}). Skipping the merge until it is resolved by hand."
+            exit 0
+          fi
+
+          upstream_sha="$(git rev-parse "refs/tags/upstream/${latest_tag}^{commit}")"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            # The fork owns .github/workflows: never take upstream workflow changes.
+            git merge --no-commit --no-ff "$upstream_sha" || true
+            if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+              echo "::error::git merge of upstream ${latest_tag} failed without starting a merge."
+              exit 1
+            fi
+            git rm -r -q -f --ignore-unmatch -- .github/workflows
+            if git cat-file -e HEAD:.github/workflows 2>/dev/null; then
+              git checkout HEAD -- .github/workflows
+            fi
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [[ -n "$conflicts" ]]; then
+              printf 'Conflicting files:\n%s\n' "$conflicts"
+              git merge --abort
+              git push origin "HEAD:refs/heads/${marker}"
+              echo "::error::Upstream ${latest_tag} conflicts with the fork. Resolve by hand: git fetch https://github.com/lukaspieper/Gcam-Services-Provider.git tag ${latest_tag}; git merge --no-ff ${latest_tag}; keep the fork's .github/workflows; set .github/upstream-release-tag to ${latest_tag}; commit and push to main; then delete branch ${marker}. Later runs skip ${latest_tag} while ${marker} exists."
+              exit 1
+            fi
+          fi
+          printf '%s\n' "$latest_tag" > .github/upstream-release-tag
+          git add .github/upstream-release-tag
+          git commit -m "chore: integrate upstream release ${latest_tag}"
+          git push origin HEAD:refs/heads/main
+          echo 'merged=true' >> "$GITHUB_OUTPUT"
+
+      - name: Resolve the release source
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          MERGED: ${{ steps.sync.outputs.merged }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == 'push' ]]; then
+            branch_sha="$(git ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')"
+            if [[ -n "$branch_sha" && "$branch_sha" != "$(git rev-parse HEAD)" ]] && git merge-base --is-ancestor HEAD "$branch_sha"; then
+              echo 'build=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if [[ "$EVENT_NAME" == 'schedule' && "$MERGED" != 'true' ]]; then
+            # Scheduled runs build only after merging a new upstream release in this run.
+            echo 'No new upstream release was merged; nothing to build.'
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          upstream_tag="$(tr -d '\r\n' < .github/upstream-release-tag)"
+          upstream_body="$(gh api "repos/lukaspieper/Gcam-Services-Provider/releases/tags/${upstream_tag}" --jq '.body // "No upstream release notes were published."')"
+
+          source_sha="$(git rev-parse HEAD)"
+          existing="$(SOURCE_SHA="$source_sha" gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select((.body // "") | contains("Fork source commit: `" + env.SOURCE_SHA + "`")) | select(any(.assets[]?; .name == "gcam-services-provider-fork.apk")) | .tag_name' | head -n 1)"
+          if [[ -n "$existing" ]]; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          base_version="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          [[ -n "$base_version" ]] || { echo 'Could not resolve versionName from app/build.gradle.kts.' >&2; exit 1; }
+          version_name="${base_version}-fork.${GITHUB_RUN_NUMBER}"
+          # Upstream version codes are around 100000010, stay well above them.
+          version_code="$((200000000 + GITHUB_RUN_NUMBER))"
+          printf 'build=true\nsource_sha=%s\nupstream_tag=%s\nversion_name=%s\nversion_code=%s\n' \
+            "$source_sha" "$upstream_tag" "$version_name" "$version_code" >> "$GITHUB_OUTPUT"
+          printf 'upstream_body_b64=%s\n' "$(printf '%s' "$upstream_body" | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 17
+        if: steps.resolve.outputs.build == 'true'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        if: steps.resolve.outputs.build == 'true'
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
+
+      - name: Build unsigned APK
+        if: steps.resolve.outputs.build == 'true'
+        env:
+          FORK_VERSION_NAME: ${{ steps.resolve.outputs.version_name }}
+          FORK_VERSION_CODE: ${{ steps.resolve.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon :app:assemblePhotosonlyRelease
+          apk_path="$(find app/build/outputs/apk/photosonly/release -type f -name '*.apk' -print -quit)"
+          [[ -n "$apk_path" ]] || { echo 'Gradle did not produce a release APK.' >&2; exit 1; }
+          cp "$apk_path" "$RUNNER_TEMP/unsigned.apk"
+
+      # The signing key is only available to this step, after Gradle has finished.
+      - name: Sign and verify the APK
+        if: steps.resolve.outputs.build == 'true'
+        env:
+          GSP_KEYSTORE_BASE64: ${{ secrets.GSP_KEYSTORE_BASE64 }}
+          GSP_KEYSTORE_PASSWORD: ${{ secrets.GSP_KEYSTORE_PASSWORD }}
+          GSP_KEY_PASSWORD: ${{ secrets.GSP_KEY_PASSWORD }}
+          EXPECTED_VERSION_NAME: ${{ steps.resolve.outputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ steps.resolve.outputs.version_code }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GSP_KEYSTORE_BASE64:?Missing GSP_KEYSTORE_BASE64 secret}"
+          : "${GSP_KEYSTORE_PASSWORD:?Missing GSP_KEYSTORE_PASSWORD secret}"
+          : "${GSP_KEY_PASSWORD:?Missing GSP_KEY_PASSWORD secret}"
+          key="$RUNNER_TEMP/gsp-release.jks"
+          printf '%s' "$GSP_KEYSTORE_BASE64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          build_tools="$(find "$sdk_root/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          analyzer="$(find "$sdk_root" -type f -name apkanalyzer -print -quit)"
+          apk="$RUNNER_TEMP/gcam-services-provider-fork.apk"
+          "$build_tools/zipalign" -f 4 "$RUNNER_TEMP/unsigned.apk" "$apk"
+          "$build_tools/apksigner" sign --v4-signing-enabled false --ks "$key" --ks-key-alias gsp-release \
+            --ks-pass env:GSP_KEYSTORE_PASSWORD --key-pass env:GSP_KEY_PASSWORD "$apk"
+          rm -f "$key"
+          "$build_tools/apksigner" verify --verbose "$apk"
+          test "$("$analyzer" manifest application-id "$apk")" = 'com.google.android.apps.photos'
+          test "$("$analyzer" manifest version-name "$apk")" = "$EXPECTED_VERSION_NAME"
+          test "$("$analyzer" manifest version-code "$apk")" = "$EXPECTED_VERSION_CODE"
+
+      - name: Upload APK artifact
+        if: steps.resolve.outputs.build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gcam-services-provider-fork-apk
+          path: ${{ runner.temp }}/gcam-services-provider-fork.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Publish GitHub Release
+        if: steps.resolve.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_PATH: ${{ runner.temp }}/gcam-services-provider-fork.apk
+          RELEASE_TAG: v${{ steps.resolve.outputs.version_name }}
+          VERSION_NAME: ${{ steps.resolve.outputs.version_name }}
+          VERSION_CODE: ${{ steps.resolve.outputs.version_code }}
+          SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
+          UPSTREAM_TAG: ${{ steps.resolve.outputs.upstream_tag }}
+          UPSTREAM_BODY_B64: ${{ steps.resolve.outputs.upstream_body_b64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$UPSTREAM_BODY_B64" | base64 --decode > "$RUNNER_TEMP/upstream-notes.md"
+          {
+            printf 'Customized Gcam Services Provider fork build (flavor `photosonly`).\n\n'
+            printf 'Fork source commit: `%s`\n' "$SOURCE_SHA"
+            printf 'Tracked upstream release: `%s`\n' "$UPSTREAM_TAG"
+            printf 'Android version: `%s` (versionCode %s)\n\n' "$VERSION_NAME" "$VERSION_CODE"
+            printf '## Fork changes\n\n'
+            cat .github/fork-release-features.md
+            printf '\n\n## Upstream release notes\n\n'
+            cat "$RUNNER_TEMP/upstream-notes.md"
+            printf '\n\nPackage ID: `com.google.android.apps.photos`. The APK is signed with this fork’s release key, so it cannot be installed over the upstream APK. Uninstall that one first.\n'
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$RELEASE_TAG" "$APK_PATH" --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_SHA" --title "Gcam Services Provider $VERSION_NAME (default-student fork)" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
