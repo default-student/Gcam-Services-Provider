@@ -25,7 +25,6 @@ import android.view.WindowInsets
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.MediaController
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.VideoView
@@ -54,6 +53,7 @@ class PreviewRedirectActivity : Activity() {
 
     private lateinit var imageView: ZoomImageView
     private lateinit var videoView: VideoView
+    private lateinit var playOverlay: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var messageView: TextView
     private lateinit var counterView: TextView
@@ -166,7 +166,7 @@ class PreviewRedirectActivity : Activity() {
         screenOffReceiver = receiver
 
         val mainId = mainUri.lastPathSegment?.toLongOrNull()
-        val mainIsVideo = (intent.type ?: "").startsWith("video/")
+        val mainIsVideo = isVideo(mainUri)
         // show the tapped one right away, the others need a media store lookup
         items = listOf(Item(mainUri, mainIsVideo))
         show(0)
@@ -183,6 +183,16 @@ class PreviewRedirectActivity : Activity() {
                 updateNavigation()
             }
         }
+    }
+
+    /** The intent type is not reliable for videos, so ask the provider and look at the uri. */
+    private fun isVideo(uri: Uri): Boolean {
+        val type = try {
+            contentResolver.getType(uri)
+        } catch (e: Exception) {
+            null
+        } ?: intent.type ?: ""
+        return type.startsWith("video/") || uri.pathSegments.contains("video")
     }
 
     /** Looks up another item of the session. Needs the media permission, null without it. */
@@ -231,11 +241,35 @@ class PreviewRedirectActivity : Activity() {
 
         videoView = VideoView(this)
         videoView.visibility = View.GONE
-        videoView.setMediaController(MediaController(this))
+        // VideoView wants the focus in touch mode, which would swallow the first tap
+        videoView.isFocusableInTouchMode = false
         videoView.setOnPreparedListener { videoView.seekTo(1) } // show the first frame
+        videoView.setOnCompletionListener { playOverlay.visibility = View.VISIBLE }
+        // no MediaController, its floating bar would cover the navigation of this viewer
+        videoView.setOnClickListener {
+            if (videoView.isPlaying) {
+                videoView.pause()
+                playOverlay.visibility = View.VISIBLE
+            } else {
+                videoView.start()
+                playOverlay.visibility = View.GONE
+            }
+        }
         root.addView(
             videoView,
             FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER)
+        )
+
+        playOverlay = TextView(this)
+        playOverlay.text = "▶"
+        playOverlay.textSize = 56f
+        playOverlay.setTextColor(Color.WHITE)
+        playOverlay.setShadowLayer(dp(6).toFloat(), 0f, 0f, Color.BLACK)
+        playOverlay.alpha = 0.85f
+        playOverlay.visibility = View.GONE
+        root.addView(
+            playOverlay,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER)
         )
 
         progressBar = ProgressBar(this)
@@ -321,6 +355,7 @@ class PreviewRedirectActivity : Activity() {
         val generation = ++loadGeneration
         updateNavigation()
         messageView.visibility = View.GONE
+        playOverlay.visibility = View.GONE
         videoView.stopPlayback()
 
         if (item.isVideo) {
@@ -328,7 +363,9 @@ class PreviewRedirectActivity : Activity() {
             imageView.setBitmap(null)
             progressBar.visibility = View.GONE
             videoView.visibility = View.VISIBLE
+            playOverlay.visibility = View.VISIBLE
             videoView.setOnErrorListener { _, _, _ ->
+                playOverlay.visibility = View.GONE
                 showMessage()
                 true
             }
