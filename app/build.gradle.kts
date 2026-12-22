@@ -36,3 +36,10 @@ android {
         includeInBundle = false
     }
 }
+
+// Fork release builds set their own version, see .github/workflows/fork-release.yml.
+// Kept apart from defaultConfig above so upstream version bumps merge without conflicts.
+android.defaultConfig {
+    System.getenv("FORK_VERSION_CODE")?.toIntOrNull()?.let { versionCode = it }
+    System.getenv("FORK_VERSION_NAME")?.let { versionName = it }
+}

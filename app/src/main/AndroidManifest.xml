@@ -1,6 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Optional. Lets the lock screen viewer show all media of a locked camera session. -->
+    <!-- Without it only the item the camera hands over is shown. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <application
         android:forceQueryable="true"
         android:allowBackup="false"
@@ -19,7 +27,10 @@
 
         <activity
             android:name="de.lukaspieper.gcam.PreviewRedirectActivity"
-            android:exported="true">
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:showWhenLocked="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
 
             <!-- Credits to Calyx developers: -->
             <!-- https://gitlab.com/CalyxOS/platform_external_calyx_GCamPhotosPreview -->

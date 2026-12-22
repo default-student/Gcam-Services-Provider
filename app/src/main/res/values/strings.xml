@@ -1,3 +1,6 @@
 <resources>
     <string name="app_name">Gcam Services Provider</string>
+    <string name="open_in_gallery">Open in gallery</string>
+    <string name="could_not_load">Could not load this item</string>
+    <string name="position">%1$d / %2$d</string>
 </resources>

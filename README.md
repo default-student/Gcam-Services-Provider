@@ -1,3 +1,5 @@
+> **Fork:** this is the default-student fork. It adds a viewer for photos taken from the lock screen, see [.github/FORK_RELEASE.md](.github/FORK_RELEASE.md).
+
 # Gcam Services Provider
 
 [![continuous](https://github.com/lukaspieper/Gcam-Services-Provider/workflows/continuous/badge.svg)](https://github.com/lukaspieper/Gcam-Services-Provider/actions)

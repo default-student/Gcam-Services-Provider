@@ -20,7 +20,10 @@
 
         <activity
             android:name="de.lukaspieper.gcam.PreviewRedirectActivity"
-            android:exported="true">
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:showWhenLocked="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
 
             <!-- Credits to Calyx developers: -->
             <!-- https://gitlab.com/CalyxOS/platform_external_calyx_GCamPhotosPreview -->
